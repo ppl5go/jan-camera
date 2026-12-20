@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>JANカメラ読取</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 100vh;
+    }
+    .bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    input {
+      flex: 1;
+      min-width: 220px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 14px;
+    }
+    button {
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: none;
+      background: #0891b2;
+      color: #fff;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.secondary { background: #334155; }
+    .viewport {
+      position: relative;
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #000;
+      aspect-ratio: 4 / 3;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .guide {
+      position: absolute;
+      left: 10%;
+      right: 10%;
+      top: 50%;
+      transform: translateY(-50%);
+      height: 76px;
+      border: 2px solid #22d3ee;
+      border-radius: 8px;
+      box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.45);
+      pointer-events: none;
+    }
+    .status {
+      text-align: center;
+      font-size: 14px;
+      font-weight: 700;
+      color: #67e8f9;
+      min-height: 22px;
+    }
+    .error { color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <input id="gasUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec">
+    <button id="restartBtn" type="button">再起動</button>
+    <button id="backBtn" class="secondary" type="button">戻る</button>
+  </div>
+
+  <div class="viewport">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="guide" aria-hidden="true"></div>
+  </div>
+
+  <div id="status" class="status">初期化中...</div>
+
+  <script>
+    const STORAGE_KEY = 'compact_pack_gas_url';
+    const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbyBLBbK0Ya9y-LzhtG6hUjEzJ1YficOvo6RgsZ1BpmB6cCAo-iEIEHnW_NreWU_cV_5Kw/exec';
+    const params = new URLSearchParams(location.search);
+    const gasUrlInput = document.getElementById('gasUrl');
+    const statusEl = document.getElementById('status');
+    const videoEl = document.getElementById('video');
+
+    let stream = null;
+    let timer = null;
+    let redirecting = false;
+
+    const initialGasUrl = params.get('return') || localStorage.getItem(STORAGE_KEY) || DEFAULT_GAS_URL;
+    gasUrlInput.value = initialGasUrl;
+    if (initialGasUrl) localStorage.setItem(STORAGE_KEY, initialGasUrl);
+
+    gasUrlInput.addEventListener('change', () => {
+      localStorage.setItem(STORAGE_KEY, gasUrlInput.value.trim());
+    });
+
+    function setStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.classList.toggle('error', isError);
+    }
+
+    function stopCamera() {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      videoEl.srcObject = null;
+    }
+
+    function buildRedirectUrl(jan) {
+      const base = gasUrlInput.value.trim();
+      if (!base) return '';
+      const sep = base.includes('?') ? '&' : '?';
+      return `${base}${sep}jan=${encodeURIComponent(jan)}&mode=C`;
+    }
+
+    function redirectWithJan(jan) {
+      if (redirecting) return;
+      const target = buildRedirectUrl(jan);
+      stopCamera();
+      if (!target) {
+        setStatus(`読取成功: ${jan}（上部にGASのURLを入力してください）`, true);
+        return;
+      }
+      redirecting = true;
+      setStatus(`読取完了: ${jan} → 注文画面へ戻ります...`);
+      location.replace(target);
+    }
+
+    async function startCamera() {
+      redirecting = false;
+      stopCamera();
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus('このブラウザではカメラを利用できません（HTTPS環境か確認してください）', true);
+        return;
+      }
+
+      let detector = null;
+      if (typeof window.BarcodeDetector === 'function') {
+        try {
+          detector = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+        } catch (_) {
+          detector = null;
+        }
+      }
+
+      try {
+        setStatus('カメラ起動中...');
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false
+        });
+        videoEl.srcObject = stream;
+        await videoEl.play();
+
+        if (!detector) {
+          setStatus('BarcodeDetector非対応ブラウザです（Safari/Chromeの対応状況を確認してください）', true);
+          return;
+        }
+
+        setStatus('JANコードを枠内に合わせてください');
+        timer = setInterval(async () => {
+          if (redirecting || videoEl.readyState < 2) return;
+          try {
+            const barcodes = await detector.detect(videoEl);
+            if (!barcodes || !barcodes.length) return;
+            const jan = String(barcodes[0].rawValue || '').replace(/[^\d]/g, '');
+            if (jan.length === 8 || jan.length === 12 || jan.length === 13) {
+              redirectWithJan(jan);
+            }
+          } catch (_) {
+            // フレーム単位の読取失敗は無視して継続
+          }
+        }, 220);
+      } catch (err) {
+        const name = err && err.name ? `${err.name}: ` : '';
+        setStatus('カメラ起動エラー: ' + name + (err && err.message ? err.message : '権限を確認してください'), true);
+      }
+    }
+
+    document.getElementById('restartBtn').addEventListener('click', startCamera);
+    document.getElementById('backBtn').addEventListener('click', () => {
+      stopCamera();
+      const base = gasUrlInput.value.trim();
+      if (base) {
+        location.href = base;
+      } else {
+        history.back();
+      }
+    });
+
+    window.addEventListener('pagehide', stopCamera);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopCamera();
+    });
+
+    startCamera();
+  </script>
+</body>
+</html>
